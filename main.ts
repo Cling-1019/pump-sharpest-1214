@@ -1,107 +1,161 @@
-// Pump.fun paper sprint bot (sharpest 6h): sniper entry, disciplined exits.
-// Paper money only; deterministic, no clock, no randomness.
+// Deterministic pump.fun paper-trading sniper. Paper only: orders go to the
+// make.fun replay harness, never to a real wallet or chain.
 //
-// Entry: within one slot of creation, exactly one outside buyer beside the
-// creator, creator bought modestly and has not sold, and real SOL already
-// in the curve between 2.5 and 30. Exit: peel 70% at +14%, rest at +28%,
-// cut at -8%, max hold 28 slots, bail if the creator sells while we hold.
-import { BPS, runBot, type Batch, type BotState, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
+// Entry (decided one slot after creation): exactly one outside buyer so far,
+// the creator bought a modest amount and has not sold, and the curve's real
+// SOL reserve sits in a healthy band. Exits are mechanical: peel half at
+// +14%, the rest at +28%, cut everything at -8%, bail instantly if the
+// creator sells, and never hold longer than ~28 slots.
 
-const STAKE = 75_000_000n;        // 0.075 SOL a coin
-const MIN_BUY = 5_000_000n;
-const MIN_REAL = 2_500_000_000n;  // 2.5 SOL already in the curve
-const MAX_REAL = 30_000_000_000n;
-const MAX_DEV_BUY = 2_500_000_000n;
-const TP1 = 1400n, TP1_PART = 7000n, TP2 = 2800n, SL = 800n;
-const MAX_HOLD = 28;
-const SELL_FEE_BPS = 1250n;
+import { BPS, runBot } from "./vendor/makefun-bot.ts";
+import type { Batch, BotState, OrderInput } from "./vendor/makefun-bot.ts";
 
-interface Coin { dev: Pubkey; born: number; devBought: bigint; devSold: boolean; others: Set<Pubkey>; done: boolean }
-interface OpenPos { opened: number; tookFirst: boolean }
+const STAKE = 90_000_000n; // 0.09 SOL per entry
+const MIN_RESERVE = 2_500_000_000n; // 2.5 SOL real reserve
+const MAX_RESERVE = 30_000_000_000n; // 30 SOL
+const MAX_CREATOR_BUY = 2_000_000_000n; // creator stake must stay modest
+const PEEL1_BPS = 1400n; // +14%
+const PEEL2_BPS = 2800n; // +28%
+const CUT_BPS = -800n; // -8%
+const MAX_HOLD_SLOTS = 28;
+const FEE_HAIRCUT_BPS = 125n; // rough curve-fee allowance when marking value
 
-const coins = new Map<Pubkey, Coin>();
-const open = new Map<Pubkey, OpenPos>();
-
-function sellProceeds(tokens: bigint, vq: bigint, vt: bigint, tx: bigint): bigint {
-  if (tokens <= 0n || vt <= 0n) return 0n;
-  const gross = (tokens * vq) / (vt + tokens);
-  const net = (gross * (BPS - SELL_FEE_BPS)) / BPS - tx;
-  return net > 0n ? net : 0n;
+interface Launch {
+  creator: string;
+  createdSlot: number;
+  outsideBuyers: Set<string>;
+  creatorBuyLamports: bigint;
+  creatorSold: boolean;
+  decided: boolean;
 }
 
-function track(batch: Batch): void {
+interface Held {
+  entrySlot: number;
+  peeled: boolean;
+  bail: boolean;
+}
+
+const launches = new Map<string, Launch>();
+const held = new Map<string, Held>();
+
+function markValueLamports(state: BotState, mint: string, tokens: bigint): bigint {
+  const curve = state.curves.get(mint);
+  if (!curve || tokens === 0n) return 0n;
+  const gross =
+    (tokens * curve.virtual_quote_reserves) /
+    (curve.virtual_token_reserves + tokens);
+  return (gross * (BPS - FEE_HAIRCUT_BPS)) / BPS;
+}
+
+function hasPendingSell(state: BotState, mint: string): boolean {
+  for (const p of state.pending.values()) {
+    if (p.order.side === "sell" && p.order.mint === mint) return true;
+  }
+  return false;
+}
+
+function onBatch(state: BotState, batch: Batch): OrderInput[] {
+  const orders: OrderInput[] = [];
+
   for (const e of batch.events) {
-    if (e.event === 'CreateEvent') {
-      if (!coins.has(e.mint)) coins.set(e.mint, { dev: e.creator, born: e.slot, devBought: 0n, devSold: false, others: new Set(), done: false });
-    } else if (e.event === 'TradeEvent') {
-      const c = coins.get(e.mint);
-      if (!c) continue;
-      const amount = BigInt(e.quote_amount);
-      if (e.user === c.dev) { if (e.is_buy) c.devBought += amount; else c.devSold = true; }
-      else if (e.is_buy) c.others.add(e.user);
+    if (e.event === "CreateEvent") {
+      launches.set(e.mint, {
+        creator: e.creator,
+        createdSlot: e.slot,
+        outsideBuyers: new Set(),
+        creatorBuyLamports: 0n,
+        creatorSold: false,
+        decided: false,
+      });
+    } else if (e.event === "TradeEvent") {
+      const launch = launches.get(e.mint);
+      if (launch) {
+        if (e.user === launch.creator) {
+          if (e.is_buy) launch.creatorBuyLamports += BigInt(e.sol_amount);
+          else launch.creatorSold = true;
+        } else if (e.is_buy) {
+          launch.outsideBuyers.add(e.user);
+        }
+      }
+      const h = held.get(e.mint);
+      if (h && launch && e.user === launch.creator && !e.is_buy) h.bail = true;
     }
   }
-}
 
-function exits(state: BotState, orders: OrderInput[]): void {
-  const tx = state.txFeeLamports();
-  for (const [mint, holding] of state.positions) {
+  // ---- exits first, so a bail/cut is never delayed by a new entry ----
+  for (const [mint, pos] of state.positions) {
+    const h = held.get(mint) ?? { entrySlot: batch.slot, peeled: false, bail: false };
+    held.set(mint, h);
+    if (pos.token_amount === 0n || hasPendingSell(state, mint)) continue;
+    const value = markValueLamports(state, mint, pos.token_amount);
+    const pnlBps =
+      pos.cost_lamports > 0n
+        ? ((value - pos.cost_lamports) * BPS) / pos.cost_lamports
+        : 0n;
+    const aged = batch.slot - h.entrySlot >= MAX_HOLD_SLOTS;
+    let sellTokens = 0n;
+    if (h.bail || aged || pnlBps <= CUT_BPS || pnlBps >= PEEL2_BPS) {
+      sellTokens = pos.token_amount;
+    } else if (!h.peeled && pnlBps >= PEEL1_BPS) {
+      sellTokens = pos.token_amount / 2n;
+      h.peeled = true;
+    }
+    if (sellTokens > 0n) {
+      orders.push({
+        side: "sell",
+        mint,
+        token_amount: sellTokens,
+        max_slippage_bps: 2000,
+      });
+    }
+  }
+
+  // forget positions that are gone and have no buy still in flight
+  for (const mint of [...held.keys()]) {
+    if (state.positions.has(mint)) continue;
+    let pendingBuy = false;
+    for (const p of state.pending.values()) {
+      if (p.order.side === "buy" && p.order.mint === mint) pendingBuy = true;
+    }
+    if (!pendingBuy) held.delete(mint);
+  }
+
+  // ---- entries: one slot after creation, strict filter ----
+  for (const [mint, launch] of launches) {
+    if (launch.decided || batch.slot !== launch.createdSlot + 1) continue;
+    launch.decided = true;
+    if (launch.outsideBuyers.size !== 1) continue;
+    if (launch.creatorSold) continue;
+    if (launch.creatorBuyLamports < 200_000_000n) continue; // creator needs skin in the game
+    if (launch.creatorBuyLamports > MAX_CREATOR_BUY) continue;
     const curve = state.curves.get(mint);
     if (!curve || curve.complete) continue;
-    let pos = open.get(mint);
-    if (!pos) { pos = { opened: state.slot, tookFirst: false }; open.set(mint, pos); }
-    const value = sellProceeds(holding.token_amount, curve.virtual_quote_reserves, curve.virtual_token_reserves, tx);
-    const cost = holding.cost_lamports;
-    const coin = coins.get(mint);
-    const bail = (coin?.devSold ?? false) || state.slot - pos.opened >= MAX_HOLD
-      || (cost > 0n && value * BPS <= cost * (BPS - SL))
-      || (cost > 0n && value * BPS >= cost * (BPS + TP2));
-    if (bail) {
-      orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 10_000 });
-      open.delete(mint);
-      continue;
-    }
-    if (!pos.tookFirst && cost > 0n && value * BPS >= cost * (BPS + TP1)) {
-      const part = (holding.token_amount * TP1_PART) / BPS;
-      if (part > 0n) { orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 }); pos.tookFirst = true; }
+    if (curve.real_quote_reserves < MIN_RESERVE) continue;
+    if (curve.real_quote_reserves > MAX_RESERVE) continue;
+    if (state.committedPositionCount() >= state.hello.caps.max_open_positions) continue;
+    const cap = state.maxBuyLamports(mint);
+    const affordable = state.freeCashLamports() - state.txFeeLamports();
+    let size = STAKE;
+    if (size > cap) size = cap;
+    if (size > affordable) size = affordable;
+    if (size < STAKE / 3n) continue; // too small to be worth the fees
+    held.set(mint, { entrySlot: batch.slot, peeled: false, bail: false });
+    orders.push({
+      side: "buy",
+      mint,
+      quote_lamports: size,
+      max_slippage_bps: 1500,
+    });
+  }
+
+  // prune stale launches so the map stays small over a long replay
+  for (const [mint, launch] of launches) {
+    if (batch.slot - launch.createdSlot > 64 && !held.has(mint)) {
+      launches.delete(mint);
     }
   }
-  for (const mint of [...open.keys()]) if (!state.positions.has(mint)) open.delete(mint);
+
+  return orders.slice(0, state.hello.caps.max_orders_per_batch);
 }
 
-function entries(state: BotState, orders: OrderInput[]): void {
-  const cap = state.hello.caps.max_open_positions;
-  for (const [mint, c] of coins) {
-    if (c.done) continue;
-    if (state.slot - c.born > 1) { c.done = true; continue; }
-    if (state.positions.has(mint)) { c.done = true; continue; }
-    const curve = state.curves.get(mint);
-    if (!curve || curve.complete) continue;
-    const tapeOk = c.others.size === 1 && !c.devSold && c.devBought > 0n && c.devBought <= MAX_DEV_BUY;
-    const reserveOk = curve.real_quote_reserves >= MIN_REAL && curve.real_quote_reserves <= MAX_REAL;
-    if (!tapeOk || !reserveOk) continue;
-    if (state.committedPositionCount() + orders.length >= cap) return;
-    let stake = STAKE;
-    const maxBuy = state.maxBuyLamports(mint);
-    if (stake > maxBuy) stake = maxBuy;
-    const free = state.freeCashLamports();
-    if (stake > free) stake = free;
-    if (stake < MIN_BUY) continue;
-    const vq = curve.virtual_quote_reserves, vt = curve.virtual_token_reserves;
-    const tokens = vq > 0n ? (stake * vt) / (vq + stake) : 0n;
-    const instant = sellProceeds(tokens, vq + stake, vt - tokens, state.txFeeLamports());
-    if (instant * BPS < stake * 8000n) continue;  // too thin: fees eat it
-    orders.push({ side: 'buy', mint, quote_lamports: stake, max_slippage_bps: 10_000 });
-    c.done = true;
-  }
-}
-
-await runBot({
-  onBatch(state, batch) {
-    track(batch);
-    const orders: OrderInput[] = [];
-    exits(state, orders);
-    entries(state, orders);
-    return orders.slice(0, state.hello.caps.max_orders_per_batch);
-  },
-});
+await runBot({ onBatch });
